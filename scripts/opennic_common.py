@@ -18,6 +18,8 @@ This file has two jobs:
 If OpenNIC ever changes the API below, this is the one file you need to fix.
 """
 
+import re
+
 import requests
 import dns.resolver
 import dns.query
@@ -32,10 +34,18 @@ import dns.name
 # the network for both TLD discovery and (usually) zone transfers.
 OPENNIC_SERVER_LIST_API = "https://api.opennicproject.org/geoip/?json&ipv=4&res=15"
 
-# If the API above is ever unreachable, add one or two IP addresses you've
-# confirmed work (e.g. by checking https://servers.opennicproject.org/ in
-# a browser) here as a last-resort fallback so the script doesn't just die.
-FALLBACK_SERVER_IPS = []
+# Second attempt if the API above doesn't return usable data: scrape
+# OpenNIC's human-readable Tier 1 server list page for IPv4 addresses.
+SERVER_LIST_PAGE = "https://servers.opennicproject.org/?tier=1"
+
+# Last-resort fallback: known Tier 1 servers, in case BOTH of the above
+# are ever unreachable (e.g. this environment's outbound HTTP is blocked,
+# or OpenNIC's own services are briefly down). These are Tier 1 (the
+# authoritative masters), which is what we want -- Tier 2 servers are
+# public resolvers and some of them reject queries from unrecognised IPs.
+# Update these if they ever stop responding -- check
+# https://servers.opennicproject.org/ in a browser for current ones.
+FALLBACK_SERVER_IPS = ["94.103.153.176", "144.76.103.143"]
 
 DNS_TIMEOUT = 6  # seconds, for quick "is this server alive" checks
 AXFR_TIMEOUT = 45  # seconds, zone transfers can be slow/large
@@ -49,18 +59,50 @@ def _make_resolver(server_ip):
     return resolver
 
 
-def _candidate_server_ips():
-    """Return a list of IP addresses worth trying, best guess first."""
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+def _try_geoip_api():
     ips = []
     try:
         resp = requests.get(OPENNIC_SERVER_LIST_API, timeout=10)
-        resp.raise_for_status()
+        content_type = resp.headers.get("Content-Type", "")
+        if "json" not in content_type.lower():
+            # Something other than JSON came back -- print a snippet so
+            # the workflow log shows *why*, instead of just "it failed".
+            print(
+                f"[opennic_common] geoip API returned status {resp.status_code}, "
+                f"content-type '{content_type}'. First 200 chars: {resp.text[:200]!r}"
+            )
+            return ips
         for entry in resp.json():
             ip = entry.get("ip")
             if ip and ip not in ips:
                 ips.append(ip)
     except Exception as exc:
-        print(f"[opennic_common] Could not reach the OpenNIC server-list API: {exc}")
+        print(f"[opennic_common] Could not reach the OpenNIC geoip API: {exc}")
+    return ips
+
+
+def _try_server_list_page():
+    ips = []
+    try:
+        resp = requests.get(SERVER_LIST_PAGE, timeout=10)
+        for ip in _IPV4_RE.findall(resp.text):
+            if ip not in ips:
+                ips.append(ip)
+    except Exception as exc:
+        print(f"[opennic_common] Could not reach the OpenNIC server-list page: {exc}")
+    return ips
+
+
+def _candidate_server_ips():
+    """Return a list of IP addresses worth trying, best guess first."""
+    ips = _try_geoip_api()
+
+    if not ips:
+        print("[opennic_common] geoip API gave nothing usable, trying the server-list page instead...")
+        ips = _try_server_list_page()
 
     for ip in FALLBACK_SERVER_IPS:
         if ip not in ips:
