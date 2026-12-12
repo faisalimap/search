@@ -1,0 +1,84 @@
+name: Refresh OpenNIC data and rebuild search site
+
+on:
+  schedule:
+    # Runs every 6 hours. Change the cron expression to adjust this.
+    # (Cron format: minute hour day month weekday -- this means
+    # "at minute 0, every 6th hour".)
+    - cron: "0 */6 * * *"
+  workflow_dispatch: {}
+    # ^ This adds a manual "Run workflow" button on the Actions tab,
+    # so you can trigger a run yourself without waiting for the schedule.
+
+# Only ever run one of these at a time, so a slow run doesn't collide
+# with the next scheduled one.
+concurrency:
+  group: refresh
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # so the workflow can commit updated data back to the repo
+  pages: write       # so it can publish the built site
+  id-token: write    # required by the official Pages deploy action
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Pull the current OpenNIC zone data (AXFR)
+        run: python scripts/fetch_zones.py
+
+      - name: Commit updated domain data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/domains.json data/changes.log
+          git diff --cached --quiet || git commit -m "Update OpenNIC domain data"
+          git push
+
+      - name: Crawl a batch of domains
+        env:
+          CRAWL_BATCH_SIZE: "100"
+        run: python scripts/crawl.py
+
+      - name: Commit crawl results
+        run: |
+          git add data/pages data/crawl_state.json
+          git diff --cached --quiet || git commit -m "Update crawled pages"
+          git push
+
+      - name: Build the static pages for Pagefind
+        run: python scripts/build_site.py
+
+      - name: Set up Node (for Pagefind)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Build the search index
+        run: npx --yes pagefind --site public
+
+      - name: Upload the site for Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
