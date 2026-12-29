@@ -1,84 +1,128 @@
+
 name: Refresh OpenNIC data and rebuild search site
 
 on:
   schedule:
-    # Runs every 6 hours. Change the cron expression to adjust this.
-    # (Cron format: minute hour day month weekday -- this means
-    # "at minute 0, every 6th hour".)
     - cron: "0 */6 * * *"
-  workflow_dispatch: {}
-    # ^ This adds a manual "Run workflow" button on the Actions tab,
-    # so you can trigger a run yourself without waiting for the schedule.
 
-# Only ever run one of these at a time, so a slow run doesn't collide
-# with the next scheduled one.
+  workflow_dispatch:
+
+# Prevent scheduled and manual refreshes from running simultaneously.
 concurrency:
   group: refresh
   cancel-in-progress: false
 
 permissions:
-  contents: write   # so the workflow can commit updated data back to the repo
-  pages: write       # so it can publish the built site
-  id-token: write    # required by the official Pages deploy action
+  contents: write
+  pages: write
+  id-token: write
 
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-      - name: Check out the repo
+      # 1. Get the latest repository version.
+      - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
+      # 2. Install Python.
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      # 3. Install project dependencies.
       - name: Install Python dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
-      - name: Pull the current OpenNIC zone data (AXFR)
+      # 4. Download OpenNIC TLD zones and update domains.json.
+      - name: Fetch OpenNIC zone data
         run: python scripts/fetch_zones.py
 
-      - name: Commit updated domain data
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/domains.json data/changes.log
-          git diff --cached --quiet || git commit -m "Update OpenNIC domain data"
-          git push
-
-      - name: Crawl a batch of domains
+      # 5. Crawl a batch of domains.
+      - name: Crawl domains
         env:
           CRAWL_BATCH_SIZE: "100"
         run: python scripts/crawl.py
 
-      - name: Commit crawl results
+      # 6. Commit all updated data together.
+      - name: Commit and push updated data
+        shell: bash
         run: |
-          git add data/pages data/crawl_state.json
-          git diff --cached --quiet || git commit -m "Update crawled pages"
-          git push
+          set -e
 
-      - name: Build the static pages for Pagefind
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add -A -- data/
+
+          if git diff --cached --quiet; then
+            echo "No data changes to commit."
+            exit 0
+          fi
+
+          git commit -m "Update OpenNIC domain and crawl data"
+
+          # Synchronize with the latest remote main before pushing.
+          # Retry if another commit reaches main during the push.
+          for attempt in 1 2 3; do
+            echo "Push attempt ${attempt}/3"
+
+            git fetch origin main
+
+            if ! git rebase origin/main; then
+              echo "Rebase conflict detected."
+              git rebase --abort || true
+              echo "Cannot safely combine the generated data with remote changes."
+              exit 1
+            fi
+
+            if git push origin HEAD:main; then
+              echo "Updated data pushed successfully."
+              exit 0
+            fi
+
+            echo "Push rejected. Will fetch and retry."
+
+            if [ "$attempt" -lt 3 ]; then
+              sleep 3
+            fi
+          done
+
+          echo "Could not push after three attempts."
+          exit 1
+
+      # 7. Generate static domain pages.
+      - name: Build static search pages
         run: python scripts/build_site.py
 
-      - name: Set up Node (for Pagefind)
+      # 8. Install Node.js for Pagefind.
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
 
-      - name: Build the search index
+      # 9. Generate the Pagefind search index.
+      - name: Build Pagefind index
         run: npx --yes pagefind --site public
 
-      - name: Upload the site for Pages
+      # 10. Upload the generated website.
+      - name: Upload GitHub Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: public
 
+      # 11. Deploy the website.
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
