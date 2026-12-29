@@ -1,0 +1,8 @@
+{
+  "domain": "akshay.geek",
+  "tld": "geek",
+  "url": "http://akshay.geek/",
+  "title": "Akshay Geek",
+  "text": "Akshay Geek You can access this site on https, but you will have to install the root CA crt from here . If you are on a modern linux, you can likely do `sudo trust anchor --store root.crt` after downloading that Then visit https://akshay.geek",
+  "crawled_at": "2026-12-29T11:36:36Z"
+}

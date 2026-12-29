@@ -1,0 +1,8 @@
+{
+  "domain": "asmgh-nip.o",
+  "tld": "o",
+  "url": "http://asmgh-nip.o/",
+  "title": "DNS Manager Login",
+  "text": "DNS Manager Login Login Please note that FREE-DNS Manager is NOT needed if you have your own server, with CWP we recommend that you use your own server for DNS hosting as it will provide you with automatic dns zone configuration. Instructions for private nameservers setup: http://wiki.centos-webpanel.com/how-to-setup-name-servers Remember me forgot password? Don't have an account ? Create an account \u00d7 Delete Zone Please confirm that you wish to delete the zone . All resource records associated with this zone will be deleted. No Yes \u00d7 Delete User Please confirm that you wish to delete the user . All resource records associated with this user will be deleted. No Yes \u00a9 Dns Manager",
+  "crawled_at": "2026-12-29T11:40:04Z"
+}
