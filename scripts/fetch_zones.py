@@ -1,43 +1,38 @@
+
 """
 fetch_zones.py
 
-This is the script that solves the "stale data" problem. Instead of
-reading a dataset someone else uploaded once, it talks directly to
-OpenNIC's own DNS servers *right now* and asks:
-  1. "What TLDs currently exist?" (.geek, .libre, .pirate, etc.)
-  2. For each one, "who is the master server for this TLD's zone?"
-  3. "Please give me a full copy of that zone" (a zone transfer / AXFR)
+Discover OpenNIC TLDs, locate their authoritative master servers,
+download their zones using AXFR, and update data/domains.json.
 
-A zone transfer lists every domain name registered under that TLD, plus
-their nameserver records. That's the raw material for everything else
-this project does.
-
-Run it like: python scripts/fetch_zones.py
-It writes/updates:
-  data/domains.json   -- the current live list of every known domain
-  data/changes.log     -- a running log of what was added/removed, and when
-
-This script is designed to be run over and over (e.g. every few hours by
-GitHub Actions) -- each run merges with what's already in domains.json
-rather than starting from scratch, so "first_seen" dates are preserved.
+Existing data is preserved whenever a zone cannot be transferred.
 """
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 
 import dns.rdatatype
 
-from opennic_common import find_opennic_server, query_txt, query_a, do_axfr
+from opennic_common import (
+    find_opennic_server,
+    query_txt,
+    query_a,
+    do_axfr,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(HERE, "..", "data")
 DOMAINS_FILE = os.path.join(DATA_DIR, "domains.json")
 CHANGES_LOG = os.path.join(DATA_DIR, "changes.log")
 
-# Zones that are OpenNIC infrastructure, not real registerable domains.
-# We don't want these cluttering up search results.
-IGNORED_ZONES = {"opennic.glue", "dns.opennic.glue"}
+IGNORED_ZONES = {
+    "opennic.glue",
+    "dns.opennic.glue",
+}
+
+TLD_PATTERN = re.compile(r"^[a-z0-9-]+$")
 
 
 def now_iso():
@@ -45,163 +40,307 @@ def now_iso():
 
 
 def load_existing_domains():
-    if os.path.exists(DOMAINS_FILE):
-        with open(DOMAINS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+    if not os.path.exists(DOMAINS_FILE):
+        return {}
+
+    with open(DOMAINS_FILE, "r", encoding="utf-8") as file:
+        data = json.load(file)
+
+    if not isinstance(data, dict):
+        raise ValueError("data/domains.json must contain a JSON object")
+
+    return data
 
 
 def discover_tlds(server_ip):
-    raw = query_txt(server_ip, "tlds.opennic.glue")
+    raw = query_txt(server_ip, "tlds.opennic.glue.")
+
     tlds = set()
+
     for entry in raw:
-        name = entry.strip().strip(".").lower()
-        if name and name not in IGNORED_ZONES:
-            tlds.add(name)
+        name = entry.strip().strip('"').strip(".").lower()
+
+        if not name or name in IGNORED_ZONES:
+            continue
+
+        if not TLD_PATTERN.fullmatch(name):
+            print(f"  Ignoring unexpected TLD entry: {name}")
+            continue
+
+        tlds.add(name)
+
+    if not tlds:
+        raise RuntimeError(
+            "OpenNIC returned no usable TLDs. "
+            "Existing domain data has not been changed."
+        )
+
     return sorted(tlds)
 
 
-def discover_master(server_ip, tld):
+def discover_masters(server_ip, tld):
     """
-    Each TLD zone publishes a TXT record on itself listing its master
-    nameserver(s) (this is how OpenNIC's own tooling finds masters too).
-    We then resolve that nameserver's own hostname to an IP address.
+    Read the master-server TXT records at <tld>.opennic.glue.
+
+    Return every master server IP that can be resolved.
     """
-    raw = query_txt(server_ip, f"{tld}.")
-    master_hostnames = [line.strip().strip(".") for line in raw if line.strip().lower().startswith("ns")]
-    for hostname in master_hostnames:
+    record_name = f"{tld}.opennic.glue."
+
+    try:
+        raw = query_txt(server_ip, record_name)
+    except Exception as exc:
+        print(f"  [{tld}] master TXT lookup failed: {exc}")
+        return []
+
+    hostnames = []
+
+    for entry in raw:
+        hostname = (
+            entry.strip()
+            .strip('"')
+            .strip()
+            .strip(".")
+            .lower()
+        )
+
+        if hostname.startswith("ns") and hostname not in hostnames:
+            hostnames.append(hostname)
+
+    master_ips = []
+
+    for hostname in hostnames:
         ip = query_a(server_ip, hostname)
-        if ip:
-            return ip
-    return None
+
+        if ip and ip not in master_ips:
+            master_ips.append(ip)
+            print(f"    Master available: {hostname} ({ip})")
+
+    return master_ips
 
 
 def collect_glue(zone, tld):
-    """
-    Collect every A record in this zone, keyed by its fully-qualified
-    name (e.g. "ns1.example.geek" -> "203.0.113.10"). Zone transfers
-    include these "glue" records specifically so that a resolver doesn't
-    need an extra round trip to find a nameserver's address -- we reuse
-    that here so the crawler can often skip an extra DNS query too.
-    """
+    """Collect A records from the transferred zone."""
     glue = {}
+
     for name, node in zone.nodes.items():
-        name_text = name.to_text()
-        qualified = tld if name_text == "@" else f"{name_text}.{tld}"
-        for rds in node.rdatasets:
-            if rds.rdtype == dns.rdatatype.A:
-                glue[qualified] = str(rds[0])
+        name_text = name.to_text().rstrip(".")
+
+        if name_text in ("", "@"):
+            qualified = tld
+        else:
+            qualified = f"{name_text}.{tld}"
+
+        for rdataset in node.rdatasets:
+            if rdataset.rdtype == dns.rdatatype.A:
+                glue[qualified] = str(rdataset[0])
+
     return glue
 
 
 def extract_domains_from_zone(zone, tld):
-    """
-    Walk every name in the transferred zone and pull out anything that
-    looks like a registered domain: a name (other than the zone apex
-    itself) that has NS records (delegated to its own nameservers) or
-    A/AAAA records (hosted directly).
-    """
+    """Extract directly registered domains from a transferred zone."""
     glue = collect_glue(zone, tld)
     found = {}
-    for name, node in zone.nodes.items():
-        name_text = name.to_text()
-        if name_text == "@":
-            continue  # this is the TLD apex itself, not a registered domain
 
-        rdtypes_here = {rds.rdtype for rds in node.rdatasets}
-        is_domain = dns.rdatatype.NS in rdtypes_here or dns.rdatatype.A in rdtypes_here or dns.rdatatype.AAAA in rdtypes_here
-        if not is_domain:
+    for name, node in zone.nodes.items():
+        name_text = name.to_text().rstrip(".")
+
+        if name_text in ("", "@"):
             continue
 
-        # Only treat direct children of the TLD as domains, e.g. "example"
-        # under "geek." -> "example.geek", not "sub.example.geek".
-        if "." in name_text.rstrip("."):
+        # Only direct children of the TLD are registered domains.
+        if "." in name_text:
+            continue
+
+        rdtypes = {
+            rdataset.rdtype
+            for rdataset in node.rdatasets
+        }
+
+        is_domain = (
+            dns.rdatatype.NS in rdtypes
+            or dns.rdatatype.A in rdtypes
+            or dns.rdatatype.AAAA in rdtypes
+        )
+
+        if not is_domain:
             continue
 
         domain = f"{name_text}.{tld}"
         nameservers = []
-        for rds in node.rdatasets:
-            if rds.rdtype == dns.rdatatype.NS:
-                for rdata in rds:
-                    ns_text = rdata.target.to_text()
-                    if ns_text.endswith("."):
-                        # Absolute name outside this zone (e.g. an external
-                        # nameserver) -- just drop the trailing dot.
-                        nameservers.append(ns_text.rstrip("."))
-                    else:
-                        # dnspython relativized this because it's inside
-                        # the zone we just transferred -- re-qualify it.
-                        nameservers.append(f"{ns_text}.{tld}")
 
-        # If this domain is hosted directly (A record at its own apex),
-        # or if one of its nameservers has a glue A record in this same
-        # zone, record that IP now -- it saves the crawler an extra
-        # DNS lookup later.
-        nameserver_ips = {ns: glue[ns] for ns in nameservers if ns in glue}
+        for rdataset in node.rdatasets:
+            if rdataset.rdtype != dns.rdatatype.NS:
+                continue
+
+            for rdata in rdataset:
+                ns_text = rdata.target.to_text()
+
+                if ns_text.endswith("."):
+                    nameserver = ns_text.rstrip(".")
+                else:
+                    nameserver = f"{ns_text}.{tld}"
+
+                if nameserver and nameserver not in nameservers:
+                    nameservers.append(nameserver)
+
+        nameserver_ips = {
+            ns: glue[ns]
+            for ns in nameservers
+            if ns in glue
+        }
+
         if domain in glue:
             nameserver_ips.setdefault(domain, glue[domain])
 
         found[domain] = {
             "tld": tld,
-            "nameservers": nameservers,
+            "nameservers": sorted(nameservers),
             "nameserver_ips": nameserver_ips,
         }
+
     return found
+
+
+def transfer_tld(server_ip, tld):
+    """
+    Try every discovered master until one successfully transfers
+    the zone. A single offline master must not block the TLD.
+    """
+    master_ips = discover_masters(server_ip, tld)
+
+    if not master_ips:
+        print(f"  [{tld}] no usable master servers found")
+        return None
+
+    for master_ip in master_ips:
+        try:
+            print(f"    Trying AXFR from {master_ip}...")
+
+            zone = do_axfr(master_ip, f"{tld}.")
+
+            domains = extract_domains_from_zone(zone, tld)
+
+            print(
+                f"  [{tld}] transferred successfully: "
+                f"{len(domains)} domains ({master_ip})"
+            )
+
+            return domains
+
+        except Exception as exc:
+            print(f"    AXFR failed on {master_ip}: {exc}")
+
+    print(f"  [{tld}] all master servers failed")
+    return None
 
 
 def main():
     os.makedirs(DATA_DIR, exist_ok=True)
+
     existing = load_existing_domains()
     timestamp = now_iso()
 
+    print("Discovering an OpenNIC DNS server...")
     server_ip = find_opennic_server()
+
+    print(f"Using OpenNIC server: {server_ip}")
+
     tlds = discover_tlds(server_ip)
+
     print(f"Found {len(tlds)} TLDs: {', '.join(tlds)}")
 
     all_current = {}
+    successful_tlds = set()
+
     for tld in tlds:
-        master_ip = discover_master(server_ip, tld)
-        if not master_ip:
-            print(f"  [{tld}] could not find a master server, skipping")
-            continue
-        try:
-            zone = do_axfr(master_ip, f"{tld}.")
-        except Exception as exc:
-            print(f"  [{tld}] zone transfer failed ({exc}), skipping")
+        domains = transfer_tld(server_ip, tld)
+
+        if domains is None:
             continue
 
-        domains = extract_domains_from_zone(zone, tld)
-        print(f"  [{tld}] {len(domains)} domains (master {master_ip})")
+        successful_tlds.add(tld)
         all_current.update(domains)
 
-    added = sorted(set(all_current) - set(existing))
-    removed = sorted(set(existing) - set(all_current))
+    if not successful_tlds:
+        raise RuntimeError(
+            "No OpenNIC zone transfers succeeded. "
+            "Existing domain data has been preserved."
+        )
+
+    if not all_current and existing:
+        raise RuntimeError(
+            "Zone transfers succeeded but returned zero domains. "
+            "Refusing to replace the existing populated database."
+        )
+
+    # Preserve domains belonging to TLDs that could not be refreshed.
+    # Also preserve TLDs missing from the latest discovery list:
+    # absence from the list alone is not proof that a TLD was removed.
+    for domain, info in existing.items():
+        old_tld = info.get("tld")
+
+        if old_tld not in successful_tlds:
+            all_current.setdefault(domain, info)
 
     merged = {}
+
     for domain, info in all_current.items():
         prior = existing.get(domain, {})
+        tld = info.get("tld", prior.get("tld", ""))
+
         merged[domain] = {
-            "tld": info["tld"],
-            "nameservers": info["nameservers"],
-            "nameserver_ips": info.get("nameserver_ips", {}),
+            "tld": tld,
+            "nameservers": info.get(
+                "nameservers",
+                prior.get("nameservers", []),
+            ),
+            "nameserver_ips": info.get(
+                "nameserver_ips",
+                prior.get("nameserver_ips", {}),
+            ),
             "first_seen": prior.get("first_seen", timestamp),
-            "last_seen": timestamp,
+            "last_seen": (
+                timestamp
+                if tld in successful_tlds
+                else prior.get("last_seen", timestamp)
+            ),
         }
 
-    with open(DOMAINS_FILE, "w", encoding="utf-8") as f:
-        json.dump(merged, f, indent=2, sort_keys=True)
+    added = sorted(set(merged) - set(existing))
+    removed = sorted(set(existing) - set(merged))
 
-    with open(CHANGES_LOG, "a", encoding="utf-8") as f:
+    # Write the database atomically so an interrupted write does not
+    # leave a partially written domains.json.
+    temporary_file = DOMAINS_FILE + ".tmp"
+
+    with open(temporary_file, "w", encoding="utf-8") as file:
+        json.dump(merged, file, indent=2, sort_keys=True)
+
+    os.replace(temporary_file, DOMAINS_FILE)
+
+    with open(CHANGES_LOG, "a", encoding="utf-8") as file:
         if added or removed:
-            f.write(f"{timestamp} +{len(added)} -{len(removed)}\n")
-            for d in added:
-                f.write(f"  + {d}\n")
-            for d in removed:
-                f.write(f"  - {d}\n")
-        else:
-            f.write(f"{timestamp} no changes ({len(merged)} domains total)\n")
+            file.write(
+                f"{timestamp} +{len(added)} -{len(removed)}\n"
+            )
 
-    print(f"Done. {len(merged)} domains total, {len(added)} new, {len(removed)} removed.")
+            for domain in added:
+                file.write(f"  + {domain}\n")
+
+            for domain in removed:
+                file.write(f"  - {domain}\n")
+        else:
+            file.write(
+                f"{timestamp} no changes ({len(merged)} domains total)\n"
+            )
+
+    print()
+    print("OpenNIC update completed.")
+    print(f"Successful TLD transfers: {len(successful_tlds)}")
+    print(f"Total domains: {len(merged)}")
+    print(f"New domains: {len(added)}")
+    print(f"Removed domains: {len(removed)}")
 
 
 if __name__ == "__main__":
