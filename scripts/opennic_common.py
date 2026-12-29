@@ -62,26 +62,39 @@ def _make_resolver(server_ip):
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
 
+
 def _try_geoip_api():
     ips = []
+
     try:
         resp = requests.get(OPENNIC_SERVER_LIST_API, timeout=10)
-        content_type = resp.headers.get("Content-Type", "")
-        if "json" not in content_type.lower():
-            # Something other than JSON came back -- print a snippet so
-            # the workflow log shows *why*, instead of just "it failed".
-            print(
-                f"[opennic_common] geoip API returned status {resp.status_code}, "
-                f"content-type '{content_type}'. First 200 chars: {resp.text[:200]!r}"
-            )
+        resp.raise_for_status()
+
+        # The OpenNIC API may return valid JSON with a text/plain
+        # content type. Parse the response body instead of relying
+        # on the Content-Type header.
+        data = resp.json()
+
+        if not isinstance(data, list):
+            print("[opennic_common] Unexpected GeoIP API response format")
             return ips
-        for entry in resp.json():
+
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+
             ip = entry.get("ip")
+
             if ip and ip not in ips:
                 ips.append(ip)
+
+        print(f"[opennic_common] GeoIP API returned {len(ips)} servers")
+
     except Exception as exc:
-        print(f"[opennic_common] Could not reach the OpenNIC geoip API: {exc}")
+        print(f"[opennic_common] Could not use GeoIP API: {exc}")
+
     return ips
+
 
 
 def _try_server_list_page():
