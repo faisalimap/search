@@ -1,0 +1,8 @@
+{
+  "domain": "churchofproz.oz",
+  "tld": "oz",
+  "url": "http://churchofproz.oz/",
+  "title": "Incorrect DNS Configuration",
+  "text": "Incorrect DNS Configuration ! Incorrect DNS configuration This domain is pointing to the IP address of a DNS nameserver instead of the IP address of the web server. How to fix this Open your domain's DNS settings and change the A record to the IP address assigned to your web hosting account.",
+  "crawled_at": "2026-12-29T14:48:35Z"
+}

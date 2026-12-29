@@ -1,0 +1,8 @@
+{
+  "domain": "crowsteak.libre",
+  "tld": "libre",
+  "url": "http://crowsteak.libre/",
+  "title": "Welcome to Crowsteak",
+  "text": "Welcome to Crowsteak Crowsteak - Website Extraordinaire What's good nigga? What's real good? Welcome to my home on the web. Check out the introduction page and tell me what you think in the CrowNet chatroom disregard that I suck cocks. Updates: - This section is now an updates section! With no backups or rolling logs! Yay! - The new section was added because I felt like it. It's essentially random comments that pop into my mind and that would normally be sent on whatever poor IRC channel I happen to be in. This is yet another off-gassing/pressure valve project for me. Maybe I'll write something so that I can ssh messages into a sub directory and have it auto update. It looks like ass at the moment because I am an old man who still cannot write a proper website. - Gopher and RSS updates will be postponed until I can update them easily; the prospect of having to update everything by hand has made me unmotivated to write for the site, which is definitely a weakness on my part but will remain one as I do not care to do thankless, purely self-motivated work like that. There is a plan to create an update pipeline in perl or something so that everything is automated, but that remains far off in the future - I might ditch the wordwrap design. It looks really nice in ttys/gopher, but it's hard to work with and I don't want to come off as a nostalgia-weenie either. I also might ditch my vm provider because it's really fucking expensive. Cool Linx Web Logs : Lifting Log Asides : Generational Dilemma Gopher Mirror",
+  "crawled_at": "2026-12-29T14:50:37Z"
+}
