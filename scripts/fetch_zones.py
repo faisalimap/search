@@ -32,6 +32,94 @@ IGNORED_ZONES = {
     "dns.opennic.glue",
 }
 
+
+# OpenNIC authoritative master IPs, based on its published
+# BIND9 zone configuration.
+#
+# These are candidate servers, not a guarantee that every server
+# is currently online or permits AXFR.
+
+MASTER_IPS_BY_TLD = {
+    "cyb": [
+        "161.97.219.84", "104.168.144.17", "163.172.168.171",
+        "178.63.116.152", "209.141.36.19", "188.226.146.136",
+        "198.98.51.33", "79.124.7.81",
+    ],
+    "geek": [
+        "161.97.219.84", "163.172.168.171", "94.103.153.176",
+        "207.192.71.13", "178.63.116.152", "209.141.36.19",
+        "198.98.51.33", "79.124.7.81", "144.76.103.143",
+    ],
+    "dyn": [
+        "161.97.219.84", "163.172.168.171", "94.103.153.176",
+        "207.192.71.13", "178.63.116.152", "209.141.36.19",
+        "198.98.51.33", "79.124.7.81", "144.76.103.143",
+    ],
+    "gopher": [
+        "161.97.219.84", "163.172.168.171", "94.103.153.176",
+        "207.192.71.13", "178.63.116.152", "209.141.36.19",
+        "198.98.51.33", "79.124.7.81", "144.76.103.143",
+    ],
+    "indy": [
+        "161.97.219.84", "163.172.168.171", "94.103.153.176",
+        "207.192.71.13", "178.63.116.152", "209.141.36.19",
+        "198.98.51.33", "79.124.7.81", "144.76.103.143",
+    ],
+    "libre": [
+        "161.97.219.84", "163.172.168.171", "94.103.153.176",
+        "207.192.71.13", "178.63.116.152", "209.141.36.19",
+        "198.98.51.33", "79.124.7.81", "144.76.103.143",
+    ],
+    "oss": [
+        "161.97.219.84", "163.172.168.171", "94.103.153.176",
+        "207.192.71.13", "178.63.116.152", "209.141.36.19",
+        "198.98.51.33", "79.124.7.81", "144.76.103.143",
+    ],
+    "parody": [
+        "161.97.219.84", "163.172.168.171", "94.103.153.176",
+        "207.192.71.13", "178.63.116.152", "209.141.36.19",
+        "198.98.51.33", "79.124.7.81", "144.76.103.143",
+    ],
+    "pirate": [
+        "161.97.219.84", "163.172.168.171", "94.103.153.176",
+        "207.192.71.13", "178.63.116.152", "209.141.36.19",
+        "198.98.51.33", "79.124.7.81", "144.76.103.143",
+    ],
+    "bbs": [
+        "161.97.219.84", "104.168.144.17", "163.172.168.171",
+        "94.103.153.176", "207.192.71.13", "178.63.116.152",
+        "188.226.146.136",
+    ],
+    "null": [
+        "163.172.168.171", "94.103.153.176",
+        "207.192.71.13", "178.63.116.152",
+        "188.226.146.136",
+    ],
+    "neo": [
+        "161.97.219.84", "104.168.144.17", "163.172.168.171",
+        "94.103.153.176", "207.192.71.13", "178.63.116.152",
+        "209.141.36.19", "188.226.146.136",
+    ],
+    "oz": [
+        "161.97.219.84", "104.168.144.17", "163.172.168.171",
+        "94.103.153.176", "207.192.71.13", "178.63.116.152",
+        "209.141.36.19", "188.226.146.136",
+        "198.98.51.33", "79.124.7.81",
+    ],
+    "chan": [
+        "161.97.219.84", "163.172.168.171",
+        "207.192.71.13", "178.63.116.152",
+        "209.141.36.19", "188.226.146.136",
+    ],
+    "epic": [
+        "161.97.219.84",
+    ],
+    "o": [
+        "161.97.219.84",
+    ],
+}
+
+
 TLD_PATTERN = re.compile(r"^[a-z0-9-]+$")
 
 
@@ -78,44 +166,25 @@ def discover_tlds(server_ip):
     return sorted(tlds)
 
 
+
 def discover_masters(server_ip, tld):
     """
-    Read the master-server TXT records at <tld>.opennic.glue.
+    Return the published candidate master IPs for this TLD.
 
-    Return every master server IP that can be resolved.
+    The server_ip argument is retained for compatibility with the
+    existing calling code. We no longer depend on resolving
+    master hostnames through that server.
     """
-    record_name = f"{tld}.opennic.glue."
+    masters = MASTER_IPS_BY_TLD.get(tld, [])
 
-    try:
-        raw = query_txt(server_ip, record_name)
-    except Exception as exc:
-        print(f"  [{tld}] master TXT lookup failed: {exc}")
+    if not masters:
+        print(f"  [{tld}] no master IP mapping available")
         return []
 
-    hostnames = []
+    print(f"  [{tld}] {len(masters)} candidate master servers")
 
-    for entry in raw:
-        hostname = (
-            entry.strip()
-            .strip('"')
-            .strip()
-            .strip(".")
-            .lower()
-        )
+    return masters.copy()
 
-        if hostname.startswith("ns") and hostname not in hostnames:
-            hostnames.append(hostname)
-
-    master_ips = []
-
-    for hostname in hostnames:
-        ip = query_a(server_ip, hostname)
-
-        if ip and ip not in master_ips:
-            master_ips.append(ip)
-            print(f"    Master available: {hostname} ({ip})")
-
-    return master_ips
 
 
 def collect_glue(zone, tld):
